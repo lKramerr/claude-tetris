@@ -230,8 +230,15 @@ kbd {
   color: var(--accent);
 }
 
-#restart-btn {
+.overlay-buttons {
   margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 200px;
+}
+
+.overlay-btn {
   background: var(--accent);
   color: var(--on-accent);
   border: none;
@@ -244,6 +251,11 @@ kbd {
   transition: background 0.15s;
 }
 
-#restart-btn:hover {
+.overlay-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.overlay-btn:hover:not(:disabled) {
   background: var(--accent-hover);
 }

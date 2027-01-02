@@ -26,7 +26,16 @@ const PIECES = [
   [[0,0,7],[7,7,7],[0,0,0]],                  // L
 ];
 
+const STANDARD_TYPES = 7;
 const LINE_SCORES = [0, 100, 300, 500, 800];
+const QUEUE_SIZE = 5;
+const MAX_DT = 100; // ms: avoids time jumps after the tab was hidden
+
+// Mechanics check these flags, never the mode name
+const MODES = {
+  classic: { name: 'Clásico', combos: false, extraPieces: false, powerUps: false, abilities: false },
+  modern: { name: 'Moderno', combos: true, extraPieces: true, powerUps: true, abilities: true },
+};
 
 const canvas = document.getElementById('board');
 const ctx = canvas.getContext('2d');
@@ -38,11 +47,14 @@ const levelEl = document.getElementById('level');
 const overlay = document.getElementById('overlay');
 const overlayTitle = document.getElementById('overlay-title');
 const overlayScore = document.getElementById('overlay-score');
-const restartBtn = document.getElementById('restart-btn');
+const overlayButtons = document.getElementById('overlay-buttons');
 const themeToggle = document.getElementById('theme-toggle');
 
 let gridColor = '#22222e';
 let shineColor = 'rgba(255,255,255,0.12)';
+
+// state: 'menu' | 'playing' | 'paused' | 'choosing' | 'over'
+let state, mode, board, current, queue, score, lines, level, lastTime, dropAccum, dropInterval, animId;
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -50,20 +62,25 @@ function applyTheme(theme) {
   const styles = getComputedStyle(document.documentElement);
   gridColor = styles.getPropertyValue('--grid').trim();
   shineColor = styles.getPropertyValue('--block-shine').trim();
-  // Redibujar: en pausa o Game Over no hay requestAnimationFrame activo
-  if (current && next) { draw(); drawNext(); }
+  // Redibujar: fuera de la partida no hay requestAnimationFrame activo
+  if (board) { draw(); drawPreviews(); }
 }
-
-let board, current, next, score, lines, level, paused, gameOver, lastTime, dropAccum, dropInterval, animId;
 
 function createBoard() {
   return Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
 }
 
-function randomPiece() {
-  const type = Math.floor(Math.random() * 7) + 1;
+function makePiece(type) {
   const shape = PIECES[type].map(row => [...row]);
   return { type, shape, x: Math.floor(COLS / 2) - Math.floor(shape[0].length / 2), y: 0 };
+}
+
+function randomPiece() {
+  return makePiece(Math.floor(Math.random() * STANDARD_TYPES) + 1);
+}
+
+function fillQueue() {
+  while (queue.length < QUEUE_SIZE) queue.push(randomPiece());
 }
 
 function collide(shape, ox, oy) {
@@ -88,6 +105,13 @@ function rotateCW(shape) {
   return result;
 }
 
+function tryMove(dx, dy) {
+  if (collide(current.shape, current.x + dx, current.y + dy)) return false;
+  current.x += dx;
+  current.y += dy;
+  return true;
+}
+
 function tryRotate() {
   const rotated = rotateCW(current.shape);
   const kicks = [0, -1, 1, -2, 2];
@@ -107,23 +131,33 @@ function merge() {
         board[current.y + r][current.x + c] = current.shape[r][c];
 }
 
+function isFullRow(row) {
+  return row.every(v => v !== 0);
+}
+
 function clearLines() {
   let cleared = 0;
   for (let r = ROWS - 1; r >= 0; r--) {
-    if (board[r].every(v => v !== 0)) {
+    if (isFullRow(board[r])) {
       board.splice(r, 1);
       board.unshift(new Array(COLS).fill(0));
       cleared++;
       r++;
     }
   }
-  if (cleared) {
-    lines += cleared;
-    score += (LINE_SCORES[cleared] || 0) * level;
-    level = Math.floor(lines / 10) + 1;
-    dropInterval = Math.max(100, 1000 - (level - 1) * 90);
-    updateHUD();
-  }
+  return cleared;
+}
+
+function speedFor(lvl) {
+  return Math.max(100, 1000 - (lvl - 1) * 90);
+}
+
+function scoreClear(cleared) {
+  if (!cleared) return;
+  lines += cleared;
+  score += LINE_SCORES[Math.min(cleared, 4)] * level;
+  level = Math.floor(lines / 10) + 1;
+  dropInterval = speedFor(level);
 }
 
 function ghostY() {
@@ -140,28 +174,23 @@ function hardDrop() {
 }
 
 function softDrop() {
-  if (!collide(current.shape, current.x, current.y + 1)) {
-    current.y++;
-    score += 1;
-    updateHUD();
-  } else {
-    lockPiece();
-  }
+  if (tryMove(0, 1)) score += 1;
+  else lockPiece();
 }
 
 function lockPiece() {
   merge();
-  clearLines();
+  scoreClear(clearLines());
+  updateHUD();
   spawn();
 }
 
 function spawn() {
-  current = next;
-  next = randomPiece();
-  if (collide(current.shape, current.x, current.y)) {
-    endGame();
-  }
-  drawNext();
+  current = queue.shift();
+  fillQueue();
+  dropAccum = 0;
+  drawPreviews();
+  if (collide(current.shape, current.x, current.y)) endGame();
 }
 
 function updateHUD() {
@@ -178,8 +207,14 @@ function drawBlock(context, x, y, colorIndex, size, alpha) {
   context.fillRect(x * size + 1, y * size + 1, size - 2, size - 2);
   // highlight
   context.fillStyle = shineColor;
-  context.fillRect(x * size + 1, y * size + 1, size - 2, 4);
+  context.fillRect(x * size + 1, y * size + 1, size - 2, Math.ceil(size * 0.13));
   context.globalAlpha = 1;
+}
+
+function drawShape(context, shape, x, y, size, alpha) {
+  for (let r = 0; r < shape.length; r++)
+    for (let c = 0; c < shape[r].length; c++)
+      drawBlock(context, x + c, y + r, shape[r][c], size, alpha);
 }
 
 function drawGrid() {
@@ -199,116 +234,154 @@ function drawGrid() {
   }
 }
 
-function draw() {
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  drawGrid();
-
-  // board
+function drawBoard() {
   for (let r = 0; r < ROWS; r++)
     for (let c = 0; c < COLS; c++)
       drawBlock(ctx, c, r, board[r][c], BLOCK);
-
-  // the piece that didn't fit overlaps the stack: don't draw it
-  if (gameOver) return;
-
-  // ghost
-  const gy = ghostY();
-  for (let r = 0; r < current.shape.length; r++)
-    for (let c = 0; c < current.shape[r].length; c++)
-      if (current.shape[r][c])
-        drawBlock(ctx, current.x + c, gy + r, current.shape[r][c], BLOCK, 0.2);
-
-  // current piece
-  for (let r = 0; r < current.shape.length; r++)
-    for (let c = 0; c < current.shape[r].length; c++)
-      drawBlock(ctx, current.x + c, current.y + r, current.shape[r][c], BLOCK);
 }
 
-function drawNext() {
-  const NB = 30;
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  drawGrid();
+  drawBoard();
+
+  // no piece in the menu; on game over the piece that didn't fit overlaps the stack
+  if (!current || state === 'over') return;
+
+  drawShape(ctx, current.shape, current.x, ghostY(), BLOCK, 0.2);
+  drawShape(ctx, current.shape, current.x, current.y, BLOCK);
+}
+
+// Draws a piece centred in a 4×4 grid whose top-left corner is (0, top) in cells
+function drawPreview(context, piece, cell, top = 0) {
+  const offX = Math.floor((4 - piece.shape[0].length) / 2);
+  const offY = Math.floor((4 - piece.shape.length) / 2);
+  drawShape(context, piece.shape, offX, top + offY, cell);
+}
+
+function drawPreviews() {
   nextCtx.clearRect(0, 0, nextCanvas.width, nextCanvas.height);
-  const shape = next.shape;
-  const offX = Math.floor((4 - shape[0].length) / 2);
-  const offY = Math.floor((4 - shape.length) / 2);
-  for (let r = 0; r < shape.length; r++)
-    for (let c = 0; c < shape[r].length; c++)
-      drawBlock(nextCtx, offX + c, offY + r, shape[r][c], NB);
+  if (queue.length) drawPreview(nextCtx, queue[0], 30);
 }
 
-function endGame() {
-  gameOver = true;
-  cancelAnimationFrame(animId);
-  draw();
-  overlayTitle.textContent = 'GAME OVER';
-  overlayScore.textContent = `Puntuación: ${score.toLocaleString()}`;
+function showOverlay(title, text, buttons) {
+  overlayTitle.textContent = title;
+  overlayScore.textContent = text;
+  overlayButtons.replaceChildren(...buttons.map(({ label, action, disabled }) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'overlay-btn';
+    button.textContent = label;
+    button.disabled = Boolean(disabled);
+    button.addEventListener('click', action);
+    return button;
+  }));
   overlay.classList.remove('hidden');
 }
 
+function endButtons() {
+  return [
+    { label: 'Reiniciar', action: () => startGame(mode) },
+    { label: 'Menú', action: showMainMenu },
+  ];
+}
+
+function finishGame(title) {
+  state = 'over';
+  cancelAnimationFrame(animId);
+  draw();
+  showOverlay(title, `Puntuación: ${score.toLocaleString()}`, endButtons());
+}
+
+function endGame() {
+  finishGame('GAME OVER');
+}
+
+function pause() {
+  state = 'paused';
+  cancelAnimationFrame(animId);
+  showOverlay('PAUSA', '', [{ label: 'Continuar', action: resume }, ...endButtons()]);
+}
+
+function resume() {
+  state = 'playing';
+  overlay.classList.add('hidden');
+  lastTime = performance.now();
+  cancelAnimationFrame(animId);
+  animId = requestAnimationFrame(loop);
+}
+
 function togglePause() {
-  if (gameOver) return;
-  paused = !paused;
-  if (!paused) {
-    overlay.classList.add('hidden');
-    lastTime = performance.now();
-    loop(lastTime);
-  } else {
-    cancelAnimationFrame(animId);
-    overlayTitle.textContent = 'PAUSA';
-    overlayScore.textContent = '';
-    overlay.classList.remove('hidden');
+  if (state === 'playing') pause();
+  else if (state === 'paused') resume();
+}
+
+function update(dt) {
+  dropAccum += dt;
+  if (dropAccum >= dropInterval) {
+    dropAccum = 0;
+    if (!tryMove(0, 1)) lockPiece();
   }
 }
 
 function loop(ts) {
-  const dt = ts - lastTime;
+  if (state !== 'playing') return;
+  const dt = Math.min(Math.max(ts - lastTime, 0), MAX_DT);
   lastTime = ts;
-  dropAccum += dt;
-  if (dropAccum >= dropInterval) {
-    dropAccum = 0;
-    if (!collide(current.shape, current.x, current.y + 1)) {
-      current.y++;
-    } else {
-      lockPiece();
-      if (gameOver) return; // endGame() can't cancel the frame already running
-    }
-  }
+  update(dt);
+  if (state !== 'playing') return; // cancelAnimationFrame can't stop the frame already running
   draw();
   animId = requestAnimationFrame(loop);
 }
 
-function init() {
+function resetStats() {
   board = createBoard();
+  current = null;
+  queue = [];
   score = 0;
   lines = 0;
   level = 1;
-  paused = false;
-  gameOver = false;
-  dropInterval = 1000;
+  dropInterval = speedFor(level);
   dropAccum = 0;
-  lastTime = performance.now();
-  next = randomPiece();
-  spawn();
   updateHUD();
-  overlay.classList.add('hidden');
+}
+
+function startGame(selected) {
+  mode = selected;
+  resetStats();
+  state = 'playing';
+  fillQueue();
+  spawn();
+  resume();
+}
+
+function showMainMenu() {
+  state = 'menu';
   cancelAnimationFrame(animId);
-  animId = requestAnimationFrame(loop);
+  resetStats();
+  draw();
+  drawPreviews();
+  showOverlay('TETRIS', 'Elige un modo',
+    Object.values(MODES).map(m => ({ label: m.name, action: () => startGame(m) })));
 }
 
 document.addEventListener('keydown', e => {
   if (e.code === 'KeyP') { togglePause(); return; }
-  if (paused || gameOver) return;
+  if (state !== 'playing') return;
   switch (e.code) {
     case 'ArrowLeft':
-      if (!collide(current.shape, current.x - 1, current.y)) current.x--;
+      tryMove(-1, 0);
       break;
     case 'ArrowRight':
-      if (!collide(current.shape, current.x + 1, current.y)) current.x++;
+      tryMove(1, 0);
       break;
     case 'ArrowDown':
+      e.preventDefault();
       softDrop();
       break;
     case 'ArrowUp':
     case 'KeyX':
+      e.preventDefault();
       tryRotate();
       break;
     case 'Space':
@@ -319,8 +392,6 @@ document.addEventListener('keydown', e => {
   updateHUD();
 });
 
-restartBtn.addEventListener('click', init);
-
 themeToggle.addEventListener('click', () => {
   const isLight = document.documentElement.dataset.theme === 'light';
   applyTheme(isLight ? 'dark' : 'light');
@@ -329,4 +400,4 @@ themeToggle.addEventListener('click', () => {
 
 applyTheme('dark');
 
-init();
+showMainMenu();
