@@ -204,6 +204,16 @@ body {
   letter-spacing: 1px;
 }
 
+.panel-section.hidden {
+  display: none;
+}
+
+.goal {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
 #next-canvas {
   display: block;
   border: 1px solid var(--border);

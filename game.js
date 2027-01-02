@@ -85,6 +85,26 @@ const MODES = {
   modern: { name: 'Moderno', combos: true, extraPieces: true, powerUps: true, abilities: true },
 };
 
+const CHALLENGES = [
+  { name: 'Sprint', goal: '40 líneas en 2:00', lines: 40, timeLimit: 120000 },
+  { name: 'Basura', goal: 'sobrevive 2:00', survive: 120000, garbageEvery: 10000 },
+  { name: 'Bloques fijos', goal: 'elimina los grises', prefill: true },
+  { name: 'Invisible', goal: '20 líneas', lines: 20, invisible: true },
+  { name: 'Rotación inversa', goal: '30 líneas', lines: 30, startLevel: 5, reverseFrom: 6 },
+];
+// Bottom rows of the fixed-blocks challenge ('#' = block)
+const PREFILL = [
+  '#..#...#..',
+  '..#...#..#',
+  '.#...#..#.',
+  '#...#..#..',
+  '..#..#...#',
+];
+
+function challengeMode(challenge) {
+  return { name: challenge.name, combos: true, extraPieces: false, powerUps: false, abilities: false, challenge };
+}
+
 const canvas = document.getElementById('board');
 const ctx = canvas.getContext('2d');
 const nextCanvas = document.getElementById('next-canvas');
@@ -96,6 +116,8 @@ const overlay = document.getElementById('overlay');
 const overlayTitle = document.getElementById('overlay-title');
 const overlayScore = document.getElementById('overlay-score');
 const overlayButtons = document.getElementById('overlay-buttons');
+const goalSection = document.getElementById('goal-section');
+const goalEl = document.getElementById('goal');
 const abilityPanel = document.getElementById('ability-panel');
 const energyBar = document.getElementById('energy-bar');
 const energyEl = document.getElementById('energy');
@@ -115,6 +137,7 @@ let boardBgColor = '#1a1a25';
 let state, mode, board, current, queue, score, lines, level, lastTime, dropAccum, dropInterval, animId;
 let combo, b2b, lastMoveRotate, fx, flashTime, freezeTime;
 let energy, hold, holdUsed, peekLeft, slowTime, undoSnapshot;
+let elapsed, garbageTimer;
 let audioCtx, muted = false;
 
 function applyTheme(theme) {
@@ -234,7 +257,8 @@ function tryMove(dx, dy) {
 }
 
 function tryRotate() {
-  const rotated = rotateCW(current.shape);
+  const reversed = level >= mode.challenge?.reverseFrom;
+  const rotated = reversed ? rotateCW(rotateCW(rotateCW(current.shape))) : rotateCW(current.shape);
   const kicks = [0, -1, 1, -2, 2];
   for (const kick of kicks) {
     if (!collide(rotated, current.x + kick, current.y)) {
@@ -289,8 +313,62 @@ function isTSpin() {
 function addLines(cleared) {
   if (mode.abilities) energy = Math.min(MAX_ENERGY, energy + cleared * ENERGY_PER_LINE);
   lines += cleared;
-  level = Math.floor(lines / 10) + 1;
+  level = startLevel() + Math.floor(lines / 10);
   dropInterval = speedFor(level);
+}
+
+function startLevel() {
+  return mode?.challenge?.startLevel || 1;
+}
+
+function fixedBlocksLeft() {
+  return board.flat().filter(v => v === GARBAGE).length;
+}
+
+function goalReached() {
+  const challenge = mode.challenge;
+  if (challenge?.lines) return lines >= challenge.lines;
+  return Boolean(challenge?.prefill) && !fixedBlocksLeft();
+}
+
+// Pushes the stack up with a garbage row that has one hole
+function addGarbage() {
+  if (board[0].some(v => v)) return endGame();
+  const row = new Array(COLS).fill(GARBAGE);
+  row[Math.floor(Math.random() * COLS)] = 0;
+  board.shift();
+  board.push(row);
+  while (collide(current.shape, current.x, current.y)) current.y--;
+}
+
+function updateChallenge(dt) {
+  const challenge = mode.challenge;
+  if (!challenge) return;
+  elapsed += dt;
+  if (challenge.timeLimit && elapsed >= challenge.timeLimit) finishGame('TIEMPO AGOTADO');
+  else if (challenge.survive && elapsed >= challenge.survive) finishGame('¡VICTORIA!');
+  else if (challenge.garbageEvery && (garbageTimer += dt) >= challenge.garbageEvery) {
+    garbageTimer -= challenge.garbageEvery;
+    addGarbage();
+  }
+  updateGoal();
+}
+
+function formatTime(ms) {
+  const seconds = Math.ceil(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function updateGoal() {
+  const challenge = mode?.challenge;
+  goalSection.classList.toggle('hidden', !challenge);
+  if (!challenge) return;
+  const limit = challenge.timeLimit || challenge.survive;
+  const parts = [];
+  if (challenge.lines) parts.push(`${lines}/${challenge.lines} líneas`);
+  if (challenge.prefill) parts.push(`${fixedBlocksLeft()} bloques`);
+  if (limit) parts.push(formatTime(Math.max(0, limit - elapsed)));
+  goalEl.textContent = parts.join(' · ');
 }
 
 function scoreClear(cleared, tspin) {
@@ -466,6 +544,8 @@ function chooseAbility(ability) {
 function lockPiece() {
   if (mode.abilities) undoSnapshot = takeSnapshot();
   const tspin = mode.combos && isTSpin();
+  // garbage can push the falling piece over the top
+  if (current.shape.some((row, r) => row.some(v => v) && current.y + r < 0)) return endGame();
   merge();
   if (current.power) applyPower(current);
   const cleared = clearLines();
@@ -475,7 +555,8 @@ function lockPiece() {
   const milestone = n => Math.floor(n / LINES_PER_POWER);
   if (mode.powerUps && milestone(lines) > milestone(linesBefore)) queue.unshift(randomPowerPiece());
   updateHUD();
-  spawn();
+  if (goalReached()) finishGame('¡VICTORIA!');
+  else spawn();
 }
 
 function spawn() {
@@ -494,6 +575,7 @@ function updateHUD() {
   scoreEl.textContent = score.toLocaleString();
   linesEl.textContent = lines;
   levelEl.textContent = level;
+  updateGoal();
   updateAbilityPanel();
 }
 
@@ -566,12 +648,14 @@ function drawBoard() {
 function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   drawGrid();
-  drawBoard();
+  // invisible challenge: locked blocks and ghost stay hidden until the game ends
+  const invisible = mode?.challenge?.invisible && state !== 'over';
+  if (!invisible) drawBoard();
 
   // no piece in the menu; on game over the piece that didn't fit overlaps the stack
   if (!current || state === 'over') return;
 
-  drawShape(ctx, current.shape, current.x, ghostY(), BLOCK, 0.2);
+  if (!invisible) drawShape(ctx, current.shape, current.x, ghostY(), BLOCK, 0.2);
   drawPiece(ctx, current, current.x, current.y, BLOCK);
   drawEffects();
 }
@@ -650,7 +734,9 @@ function finishGame(title) {
   state = 'over';
   cancelAnimationFrame(animId);
   draw();
-  showOverlay(title, `Puntuación: ${score.toLocaleString()}`, endButtons());
+  updateHUD();
+  const time = mode.challenge ? ` · Tiempo: ${formatTime(elapsed)}` : '';
+  showOverlay(title, `Puntuación: ${score.toLocaleString()}${time}`, endButtons());
 }
 
 function endGame() {
@@ -677,6 +763,8 @@ function togglePause() {
 }
 
 function update(dt) {
+  updateChallenge(dt);
+  if (state !== 'playing') return;
   flashTime = Math.max(0, flashTime - dt);
   if (fx && (fx.time -= dt) <= 0) fx = null;
   if (freezeTime > 0) {
@@ -708,7 +796,14 @@ function resetStats() {
   queue = [];
   score = 0;
   lines = 0;
-  level = 1;
+  level = startLevel();
+  elapsed = 0;
+  garbageTimer = 0;
+  if (mode?.challenge?.prefill) {
+    PREFILL.forEach((row, i) => {
+      board[ROWS - PREFILL.length + i] = [...row].map(cell => (cell === '#' ? GARBAGE : 0));
+    });
+  }
   dropInterval = speedFor(level);
   dropAccum = 0;
   combo = 0;
@@ -742,8 +837,17 @@ function showMainMenu() {
   resetStats();
   draw();
   drawPreviews();
-  showOverlay('TETRIS', 'Elige un modo',
-    Object.values(MODES).map(m => ({ label: m.name, action: () => startGame(m) })));
+  showOverlay('TETRIS', 'Elige un modo', [
+    ...Object.values(MODES).map(m => ({ label: m.name, action: () => startGame(m) })),
+    { label: 'Desafíos', action: showChallengeMenu },
+  ]);
+}
+
+function showChallengeMenu() {
+  showOverlay('DESAFÍOS', 'Elige uno', [
+    ...CHALLENGES.map(c => ({ label: `${c.name}: ${c.goal}`, action: () => startGame(challengeMode(c)) })),
+    { label: 'Volver', action: showMainMenu },
+  ]);
 }
 
 document.addEventListener('keydown', e => {
