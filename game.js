@@ -54,6 +54,20 @@ const POWERS = {
 const LINES_PER_POWER = 10;
 const DESTROYED_CELL_SCORE = 10;
 const FREEZE_TIME = 5000; // ms
+const MAX_ENERGY = 100;
+const ENERGY_PER_LINE = 10;
+const PEEK_PIECES = 10;
+const SLOW_TIME = 10000; // ms
+const SLOW_FACTOR = 2.5;
+// Order defines the 1–5 keys; use() returns false when it can't be applied
+const ABILITIES = [
+  { name: 'Hold (reservar)', cost: 25, ready: () => !holdUsed, use: holdCurrent },
+  { name: 'Ver 5 piezas', cost: 40, ready: () => !peekLeft, use: () => { peekLeft = PEEK_PIECES; return true; } },
+  { name: 'Cambiar pieza', cost: 50, ready: () => true, use: swapCurrent },
+  { name: 'Ralentizar 10s', cost: 60, ready: () => !slowTime, use: () => { slowTime = SLOW_TIME; return true; } },
+  { name: 'Deshacer', cost: 75, ready: () => Boolean(undoSnapshot), use: undo },
+];
+const HOLD = ABILITIES[0];
 const LINE_SCORES = [0, 100, 300, 500, 800];
 const TSPIN_SCORES = [400, 800, 1200, 1600]; // 0–3 lines
 const T_TYPE = 3;
@@ -82,6 +96,14 @@ const overlay = document.getElementById('overlay');
 const overlayTitle = document.getElementById('overlay-title');
 const overlayScore = document.getElementById('overlay-score');
 const overlayButtons = document.getElementById('overlay-buttons');
+const abilityPanel = document.getElementById('ability-panel');
+const energyBar = document.getElementById('energy-bar');
+const energyEl = document.getElementById('energy');
+const holdCanvas = document.getElementById('hold-canvas');
+const holdCtx = holdCanvas.getContext('2d');
+const queueSection = document.getElementById('queue-section');
+const queueCanvas = document.getElementById('queue-canvas');
+const queueCtx = queueCanvas.getContext('2d');
 const themeToggle = document.getElementById('theme-toggle');
 
 let gridColor = '#22222e';
@@ -92,6 +114,7 @@ let boardBgColor = '#1a1a25';
 // state: 'menu' | 'playing' | 'paused' | 'choosing' | 'over'
 let state, mode, board, current, queue, score, lines, level, lastTime, dropAccum, dropInterval, animId;
 let combo, b2b, lastMoveRotate, fx, flashTime, freezeTime;
+let energy, hold, holdUsed, peekLeft, slowTime, undoSnapshot;
 let audioCtx, muted = false;
 
 function applyTheme(theme) {
@@ -264,6 +287,7 @@ function isTSpin() {
 }
 
 function addLines(cleared) {
+  if (mode.abilities) energy = Math.min(MAX_ENERGY, energy + cleared * ENERGY_PER_LINE);
   lines += cleared;
   level = Math.floor(lines / 10) + 1;
   dropInterval = speedFor(level);
@@ -356,7 +380,91 @@ function softDrop() {
   else lockPiece();
 }
 
+function pieceInfo({ type, power }) {
+  return { type, power };
+}
+
+// Swaps the falling piece with the held one (or the next one)
+function holdCurrent() {
+  const incoming = hold ? makePiece(hold.type, hold.power) : queue[0];
+  if (collide(incoming.shape, incoming.x, incoming.y)) return false;
+  if (!hold) {
+    queue.shift();
+    fillQueue();
+  }
+  hold = pieceInfo(current);
+  current = incoming;
+  holdUsed = true;
+  lastMoveRotate = false;
+  dropAccum = 0;
+  return true;
+}
+
+function swapCurrent() {
+  let type;
+  do type = randomStandardType(); while (type === current.type);
+  const piece = makePiece(type, current.power);
+  if (collide(piece.shape, piece.x, piece.y)) return false;
+  current = piece;
+  lastMoveRotate = false;
+  dropAccum = 0;
+  return true;
+}
+
+// Everything the last placement can change (energy is never refunded)
+function takeSnapshot() {
+  return {
+    board: board.map(row => [...row]),
+    current: pieceInfo(current),
+    queue: queue.map(pieceInfo),
+    hold, holdUsed, score, lines, level, combo, b2b, peekLeft, freezeTime,
+  };
+}
+
+function undo() {
+  const saved = undoSnapshot;
+  ({ board, hold, holdUsed, score, lines, level, combo, b2b, peekLeft, freezeTime } = saved);
+  current = makePiece(saved.current.type, saved.current.power);
+  queue = saved.queue.map(p => makePiece(p.type, p.power));
+  dropInterval = speedFor(level);
+  dropAccum = 0;
+  lastMoveRotate = false;
+  fx = null;
+  undoSnapshot = null;
+  return true;
+}
+
+function canUse(ability) {
+  return energy >= ability.cost && ability.ready();
+}
+
+function useAbility(ability) {
+  if (!mode.abilities || !canUse(ability) || !ability.use()) return false;
+  energy -= ability.cost;
+  updateHUD();
+  drawPreviews();
+  return true;
+}
+
+function openAbilities() {
+  state = 'choosing';
+  cancelAnimationFrame(animId);
+  showOverlay('HABILIDADES', `Energía: ${energy}`, [
+    ...ABILITIES.map((ability, i) => ({
+      label: `${i + 1}. ${ability.name} · ${ability.cost}`,
+      disabled: !canUse(ability),
+      action: () => chooseAbility(ability),
+    })),
+    { label: 'Cancelar (E)', action: resume },
+  ]);
+}
+
+function chooseAbility(ability) {
+  if (useAbility(ability)) resume();
+}
+
 function lockPiece() {
+  if (mode.abilities) undoSnapshot = takeSnapshot();
   const tspin = mode.combos && isTSpin();
   merge();
   if (current.power) applyPower(current);
@@ -375,6 +483,9 @@ function spawn() {
   fillQueue();
   dropAccum = 0;
   lastMoveRotate = false;
+  holdUsed = false;
+  if (peekLeft) peekLeft--;
+  updateHUD();
   drawPreviews();
   if (collide(current.shape, current.x, current.y)) endGame();
 }
@@ -383,6 +494,15 @@ function updateHUD() {
   scoreEl.textContent = score.toLocaleString();
   linesEl.textContent = lines;
   levelEl.textContent = level;
+  updateAbilityPanel();
+}
+
+function updateAbilityPanel() {
+  abilityPanel.classList.toggle('hidden', !mode?.abilities);
+  energyBar.style.width = `${(energy / MAX_ENERGY) * 100}%`;
+  energyEl.textContent = `${energy}/${MAX_ENERGY}`;
+  holdCanvas.classList.toggle('dim', holdUsed || energy < HOLD.cost);
+  queueSection.classList.toggle('hidden', !peekLeft);
 }
 
 function drawBlock(context, x, y, colorIndex, size, alpha) {
@@ -464,6 +584,7 @@ function drawEffects() {
     ctx.globalAlpha = 1;
   }
   if (freezeTime > 0) drawStatus(`❄️ ${Math.ceil(freezeTime / 1000)}s`, 0);
+  if (slowTime > 0) drawStatus(`🐢 ${Math.ceil(slowTime / 1000)}s`, 1);
   if (!fx) return;
   ctx.globalAlpha = Math.min(1, fx.time / 400);
   ctx.font = 'bold 26px system-ui, sans-serif';
@@ -497,6 +618,10 @@ function drawPreview(context, piece, cell, top = 0) {
 function drawPreviews() {
   nextCtx.clearRect(0, 0, nextCanvas.width, nextCanvas.height);
   if (queue.length) drawPreview(nextCtx, queue[0], 30);
+  holdCtx.clearRect(0, 0, holdCanvas.width, holdCanvas.height);
+  if (hold) drawPreview(holdCtx, makePiece(hold.type, hold.power), 20);
+  queueCtx.clearRect(0, 0, queueCanvas.width, queueCanvas.height);
+  queue.slice(0, QUEUE_SIZE).forEach((piece, i) => drawPreview(queueCtx, piece, 12, i * 4));
 }
 
 function showOverlay(title, text, buttons) {
@@ -558,8 +683,10 @@ function update(dt) {
     freezeTime = Math.max(0, freezeTime - dt);
     return;
   }
+  const interval = slowTime > 0 ? dropInterval * SLOW_FACTOR : dropInterval;
+  slowTime = Math.max(0, slowTime - dt);
   dropAccum += dt;
-  if (dropAccum >= dropInterval) {
+  if (dropAccum >= interval) {
     dropAccum = 0;
     if (!tryMove(0, 1)) lockPiece();
   }
@@ -590,6 +717,12 @@ function resetStats() {
   fx = null;
   flashTime = 0;
   freezeTime = 0;
+  energy = 0;
+  hold = null;
+  holdUsed = false;
+  peekLeft = 0;
+  slowTime = 0;
+  undoSnapshot = null;
   updateHUD();
 }
 
@@ -605,6 +738,7 @@ function startGame(selected) {
 function showMainMenu() {
   state = 'menu';
   cancelAnimationFrame(animId);
+  mode = null;
   resetStats();
   draw();
   drawPreviews();
@@ -615,6 +749,18 @@ function showMainMenu() {
 document.addEventListener('keydown', e => {
   if (e.code === 'KeyP') { togglePause(); return; }
   if (e.code === 'KeyM') { muted = !muted; return; }
+  if (e.code === 'KeyE') {
+    if (e.repeat) return;
+    if (state === 'choosing') resume();
+    else if (state === 'playing' && mode.abilities) openAbilities();
+    return;
+  }
+  if (state === 'choosing') {
+    const digit = /^(?:Digit|Numpad)([1-5])$/.exec(e.code);
+    if (e.code === 'Escape') resume();
+    else if (digit) chooseAbility(ABILITIES[digit[1] - 1]);
+    return;
+  }
   if (state !== 'playing') return;
   switch (e.code) {
     case 'ArrowLeft':
@@ -635,6 +781,11 @@ document.addEventListener('keydown', e => {
     case 'Space':
       e.preventDefault();
       hardDrop();
+      break;
+    case 'KeyC':
+    case 'ShiftLeft':
+    case 'ShiftRight':
+      if (!e.repeat) useAbility(HOLD);
       break;
   }
   updateHUD();

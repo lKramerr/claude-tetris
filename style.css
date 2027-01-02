@@ -130,6 +130,50 @@ body {
   outline-offset: 2px;
 }
 
+/* ---- Habilidades ---- */
+.ability-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 16px;
+}
+
+.ability-panel.hidden {
+  display: none;
+}
+
+.energy {
+  width: 80px;
+  height: 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--board-bg);
+  overflow: hidden;
+}
+
+#energy-bar {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s;
+}
+
+.hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.preview {
+  border: 1px solid var(--border);
+  background: var(--board-bg);
+  border-radius: 4px;
+}
+
+.preview.dim {
+  opacity: 0.35;
+}
+
 /* ---- Panel lateral ---- */
 .panel {
   width: 160px;
