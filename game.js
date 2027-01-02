@@ -28,6 +28,13 @@ const PIECES = [
 
 const STANDARD_TYPES = 7;
 const LINE_SCORES = [0, 100, 300, 500, 800];
+const TSPIN_SCORES = [400, 800, 1200, 1600]; // 0–3 lines
+const T_TYPE = 3;
+const MAX_COMBO = 10;
+const B2B_MULTIPLIER = 1.5;
+const PERFECT_CLEAR_SCORE = 2000;
+const FX_TIME = 1200;   // ms a floating message stays on screen
+const FLASH_TIME = 200; // ms
 const QUEUE_SIZE = 5;
 const MAX_DT = 100; // ms: avoids time jumps after the tab was hidden
 
@@ -52,9 +59,13 @@ const themeToggle = document.getElementById('theme-toggle');
 
 let gridColor = '#22222e';
 let shineColor = 'rgba(255,255,255,0.12)';
+let accentColor = '#7aa2f7';
+let boardBgColor = '#1a1a25';
 
 // state: 'menu' | 'playing' | 'paused' | 'choosing' | 'over'
 let state, mode, board, current, queue, score, lines, level, lastTime, dropAccum, dropInterval, animId;
+let combo, b2b, lastMoveRotate, fx, flashTime;
+let audioCtx, muted = false;
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -62,6 +73,8 @@ function applyTheme(theme) {
   const styles = getComputedStyle(document.documentElement);
   gridColor = styles.getPropertyValue('--grid').trim();
   shineColor = styles.getPropertyValue('--block-shine').trim();
+  accentColor = styles.getPropertyValue('--accent').trim();
+  boardBgColor = styles.getPropertyValue('--board-bg').trim();
   // Redibujar: fuera de la partida no hay requestAnimationFrame activo
   if (board) { draw(); drawPreviews(); }
 }
@@ -109,6 +122,7 @@ function tryMove(dx, dy) {
   if (collide(current.shape, current.x + dx, current.y + dy)) return false;
   current.x += dx;
   current.y += dy;
+  lastMoveRotate = false;
   return true;
 }
 
@@ -119,6 +133,7 @@ function tryRotate() {
     if (!collide(rotated, current.x + kick, current.y)) {
       current.shape = rotated;
       current.x += kick;
+      lastMoveRotate = true;
       return;
     }
   }
@@ -152,12 +167,85 @@ function speedFor(lvl) {
   return Math.max(100, 1000 - (lvl - 1) * 90);
 }
 
-function scoreClear(cleared) {
-  if (!cleared) return;
+// T piece whose last move was a rotation, with 3+ of its 4 corners occupied
+function isTSpin() {
+  if (current.type !== T_TYPE || !lastMoveRotate) return false;
+  const filled = [[0, 0], [2, 0], [0, 2], [2, 2]].filter(([dx, dy]) => {
+    const x = current.x + dx, y = current.y + dy;
+    return x < 0 || x >= COLS || y >= ROWS || (y >= 0 && board[y][x]);
+  });
+  return filled.length >= 3;
+}
+
+function addLines(cleared) {
   lines += cleared;
-  score += LINE_SCORES[Math.min(cleared, 4)] * level;
   level = Math.floor(lines / 10) + 1;
   dropInterval = speedFor(level);
+}
+
+function scoreClear(cleared, tspin) {
+  if (!mode.combos) {
+    if (!cleared) return;
+    score += LINE_SCORES[Math.min(cleared, 4)] * level;
+    addLines(cleared);
+    return;
+  }
+
+  if (!cleared) {
+    combo = 0; // a T-spin without lines scores but doesn't break back-to-back
+    if (tspin) {
+      score += TSPIN_SCORES[0] * level;
+      showFx(['T-SPIN'], [523, 784]);
+    }
+    return;
+  }
+
+  combo++;
+  const difficult = tspin || cleared >= 4;
+  const backToBack = difficult && b2b;
+  const base = tspin ? TSPIN_SCORES[Math.min(cleared, 3)] : LINE_SCORES[Math.min(cleared, 4)];
+  const multiplier = Math.min(combo, MAX_COMBO) * (backToBack ? B2B_MULTIPLIER : 1);
+  score += Math.round(base * level * multiplier);
+  b2b = difficult;
+
+  const messages = [];
+  if (tspin) messages.push('T-SPIN');
+  else if (cleared >= 4) messages.push('TETRIS');
+  if (backToBack) messages.push('BACK-TO-BACK');
+  if (combo > 1) messages.push(`COMBO x${Math.min(combo, MAX_COMBO)}`);
+  if (board.every(row => row.every(v => !v))) {
+    score += PERFECT_CLEAR_SCORE * level;
+    messages.push('PERFECT CLEAR');
+  }
+  addLines(cleared);
+
+  const root = 330 * 2 ** (Math.min(combo, MAX_COMBO) / 12); // pitch rises with the combo
+  showFx(messages, difficult ? [root, root * 1.25, root * 1.5, root * 2] : [root, root * 1.5]);
+  flashTime = FLASH_TIME;
+}
+
+function showFx(messages, notes) {
+  if (messages.length) fx = { messages, time: FX_TIME };
+  playSound(notes);
+}
+
+function playSound(notes) {
+  const AudioContextClass = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (muted || !AudioContextClass) return;
+  audioCtx ||= new AudioContextClass();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  notes.forEach((frequency, i) => {
+    const start = audioCtx.currentTime + i * 0.07;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'square';
+    osc.frequency.value = frequency;
+    gain.gain.setValueAtTime(0.06, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.12);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(start);
+    osc.stop(start + 0.12);
+  });
 }
 
 function ghostY() {
@@ -169,6 +257,7 @@ function ghostY() {
 function hardDrop() {
   const gy = ghostY();
   score += (gy - current.y) * 2;
+  if (gy !== current.y) lastMoveRotate = false;
   current.y = gy;
   lockPiece();
 }
@@ -179,8 +268,9 @@ function softDrop() {
 }
 
 function lockPiece() {
+  const tspin = mode.combos && isTSpin();
   merge();
-  scoreClear(clearLines());
+  scoreClear(clearLines(), tspin);
   updateHUD();
   spawn();
 }
@@ -189,6 +279,7 @@ function spawn() {
   current = queue.shift();
   fillQueue();
   dropAccum = 0;
+  lastMoveRotate = false;
   drawPreviews();
   if (collide(current.shape, current.x, current.y)) endGame();
 }
@@ -250,6 +341,30 @@ function draw() {
 
   drawShape(ctx, current.shape, current.x, ghostY(), BLOCK, 0.2);
   drawShape(ctx, current.shape, current.x, current.y, BLOCK);
+  drawEffects();
+}
+
+function drawEffects() {
+  if (flashTime > 0) {
+    ctx.globalAlpha = 0.25 * (flashTime / FLASH_TIME);
+    ctx.fillStyle = accentColor;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalAlpha = 1;
+  }
+  if (!fx) return;
+  ctx.globalAlpha = Math.min(1, fx.time / 400);
+  ctx.font = 'bold 26px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = boardBgColor;
+  ctx.fillStyle = accentColor;
+  const rise = (FX_TIME - fx.time) / 40;
+  fx.messages.forEach((message, i) => {
+    const y = canvas.height / 3 + i * 32 - rise;
+    ctx.strokeText(message, canvas.width / 2, y);
+    ctx.fillText(message, canvas.width / 2, y);
+  });
+  ctx.globalAlpha = 1;
 }
 
 // Draws a piece centred in a 4×4 grid whose top-left corner is (0, top) in cells
@@ -317,6 +432,8 @@ function togglePause() {
 }
 
 function update(dt) {
+  flashTime = Math.max(0, flashTime - dt);
+  if (fx && (fx.time -= dt) <= 0) fx = null;
   dropAccum += dt;
   if (dropAccum >= dropInterval) {
     dropAccum = 0;
@@ -343,6 +460,11 @@ function resetStats() {
   level = 1;
   dropInterval = speedFor(level);
   dropAccum = 0;
+  combo = 0;
+  b2b = false;
+  lastMoveRotate = false;
+  fx = null;
+  flashTime = 0;
   updateHUD();
 }
 
@@ -367,6 +489,7 @@ function showMainMenu() {
 
 document.addEventListener('keydown', e => {
   if (e.code === 'KeyP') { togglePause(); return; }
+  if (e.code === 'KeyM') { muted = !muted; return; }
   if (state !== 'playing') return;
   switch (e.code) {
     case 'ArrowLeft':
