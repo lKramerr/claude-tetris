@@ -126,6 +126,7 @@ const holdCtx = holdCanvas.getContext('2d');
 const queueSection = document.getElementById('queue-section');
 const queueCanvas = document.getElementById('queue-canvas');
 const queueCtx = queueCanvas.getContext('2d');
+const abilityControls = document.getElementById('ability-controls');
 const themeToggle = document.getElementById('theme-toggle');
 
 let gridColor = '#22222e';
@@ -581,6 +582,7 @@ function updateHUD() {
 
 function updateAbilityPanel() {
   abilityPanel.classList.toggle('hidden', !mode?.abilities);
+  abilityControls.classList.toggle('hidden', !mode?.abilities);
   energyBar.style.width = `${(energy / MAX_ENERGY) * 100}%`;
   energyEl.textContent = `${energy}/${MAX_ENERGY}`;
   holdCanvas.classList.toggle('dim', holdUsed || energy < HOLD.cost);
