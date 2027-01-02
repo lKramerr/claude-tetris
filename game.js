@@ -18,6 +18,8 @@ const COLORS = [
   '#dce775', // Y - lime
   '#b0bec5', // 1×1 - silver
   '#a1887f', // 3×3 hollow - brown
+  '#78909c', // garbage / fixed blocks - slate
+  '#ff4081', // wildcard - magenta
 ];
 
 const PIECES = [
@@ -40,6 +42,18 @@ const STANDARD_TYPES = 7;
 const EXTRA_TYPES = [8, 9, 10, 12]; // random spawns; 1×1 is only a reward
 const SINGLE_TYPE = 11;
 const EXTRA_CHANCE = 0.1;
+const GARBAGE = 13;
+const WILD = 14;
+const POWERS = {
+  bomb: { name: 'BOMBA', icon: '💣' },
+  ray: { name: 'RAYO', icon: '⚡' },
+  dye: { name: 'TINTE', icon: '🎨' },
+  gravity: { name: 'GRAVEDAD', icon: '⬇️' },
+  freeze: { name: 'CONGELAR', icon: '❄️' },
+};
+const LINES_PER_POWER = 10;
+const DESTROYED_CELL_SCORE = 10;
+const FREEZE_TIME = 5000; // ms
 const LINE_SCORES = [0, 100, 300, 500, 800];
 const TSPIN_SCORES = [400, 800, 1200, 1600]; // 0–3 lines
 const T_TYPE = 3;
@@ -77,7 +91,7 @@ let boardBgColor = '#1a1a25';
 
 // state: 'menu' | 'playing' | 'paused' | 'choosing' | 'over'
 let state, mode, board, current, queue, score, lines, level, lastTime, dropAccum, dropInterval, animId;
-let combo, b2b, lastMoveRotate, fx, flashTime;
+let combo, b2b, lastMoveRotate, fx, flashTime, freezeTime;
 let audioCtx, muted = false;
 
 function applyTheme(theme) {
@@ -96,9 +110,59 @@ function createBoard() {
   return Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
 }
 
-function makePiece(type) {
+function makePiece(type, power) {
   const shape = PIECES[type].map(row => [...row]);
-  return { type, shape, x: Math.floor(COLS / 2) - Math.floor(shape[0].length / 2), y: 0 };
+  return { type, power, shape, x: Math.floor(COLS / 2) - Math.floor(shape[0].length / 2), y: 0 };
+}
+
+function randomPowerPiece() {
+  const keys = Object.keys(POWERS);
+  return makePiece(randomStandardType(), keys[Math.floor(Math.random() * keys.length)]);
+}
+
+// Filled cell closest to the piece's centre: carries the icon and centres the effect
+function powerCell(shape) {
+  const cells = shape.flatMap((row, r) => row.flatMap((v, c) => (v ? [{ r, c }] : [])));
+  const mr = cells.reduce((sum, cell) => sum + cell.r, 0) / cells.length;
+  const mc = cells.reduce((sum, cell) => sum + cell.c, 0) / cells.length;
+  const distance = cell => (cell.r - mr) ** 2 + (cell.c - mc) ** 2;
+  return cells.reduce((best, cell) => (distance(cell) < distance(best) ? cell : best));
+}
+
+// Runs after merge() and before clearLines()
+function applyPower(piece) {
+  const cell = powerCell(piece.shape);
+  const cx = piece.x + cell.c, cy = piece.y + cell.r;
+  let destroyed = 0;
+  const destroy = (x, y) => {
+    if (board[y]?.[x]) {
+      board[y][x] = 0;
+      destroyed++;
+    }
+  };
+
+  if (piece.power === 'bomb') {
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) destroy(cx + dx, cy + dy);
+  } else if (piece.power === 'ray') {
+    for (let x = 0; x < COLS; x++) destroy(x, cy);
+    for (let y = 0; y < ROWS; y++) destroy(cx, y);
+  } else if (piece.power === 'dye') {
+    const counts = {};
+    board.flat().forEach(v => { if (v && v !== WILD) counts[v] = (counts[v] || 0) + 1; });
+    const [top] = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+    board = board.map(row => row.map(v => (v === Number(top) ? WILD : v)));
+  } else if (piece.power === 'gravity') {
+    for (let x = 0; x < COLS; x++) {
+      const stack = board.map(row => row[x]).filter(v => v);
+      for (let y = ROWS - 1; y >= 0; y--) board[y][x] = stack.pop() || 0;
+    }
+  } else if (piece.power === 'freeze') {
+    freezeTime = FREEZE_TIME;
+  }
+
+  score += destroyed * DESTROYED_CELL_SCORE;
+  showFx([POWERS[piece.power].name], [880, 440, 220]);
 }
 
 function randomStandardType() {
@@ -166,8 +230,10 @@ function merge() {
         board[current.y + r][current.x + c] = current.shape[r][c];
 }
 
+// A row holding a wildcard also clears when a single cell is missing
 function isFullRow(row) {
-  return row.every(v => v !== 0);
+  const empty = row.filter(v => !v).length;
+  return empty === 0 || (empty === 1 && row.includes(WILD));
 }
 
 function clearLines() {
@@ -245,7 +311,10 @@ function scoreClear(cleared, tspin) {
 }
 
 function showFx(messages, notes) {
-  if (messages.length) fx = { messages, time: FX_TIME };
+  if (messages.length) {
+    const previous = fx?.time === FX_TIME ? fx.messages : []; // same lock: stack them
+    fx = { messages: [...previous, ...messages], time: FX_TIME };
+  }
   playSound(notes);
 }
 
@@ -290,9 +359,13 @@ function softDrop() {
 function lockPiece() {
   const tspin = mode.combos && isTSpin();
   merge();
+  if (current.power) applyPower(current);
   const cleared = clearLines();
+  const linesBefore = lines;
   scoreClear(cleared, tspin);
   if (mode.extraPieces && cleared >= 4) queue.unshift(makePiece(SINGLE_TYPE));
+  const milestone = n => Math.floor(n / LINES_PER_POWER);
+  if (mode.powerUps && milestone(lines) > milestone(linesBefore)) queue.unshift(randomPowerPiece());
   updateHUD();
   spawn();
 }
@@ -321,7 +394,24 @@ function drawBlock(context, x, y, colorIndex, size, alpha) {
   // highlight
   context.fillStyle = shineColor;
   context.fillRect(x * size + 1, y * size + 1, size - 2, Math.ceil(size * 0.13));
+  if (colorIndex === WILD) drawIcon(context, '★', x, y, size);
   context.globalAlpha = 1;
+}
+
+function drawIcon(context, icon, x, y, size) {
+  context.fillStyle = '#fff';
+  context.font = `${Math.round(size * 0.65)}px system-ui, sans-serif`;
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.fillText(icon, (x + 0.5) * size, (y + 0.55) * size);
+  context.textBaseline = 'alphabetic';
+}
+
+function drawPiece(context, piece, x, y, size) {
+  drawShape(context, piece.shape, x, y, size);
+  if (!piece.power) return;
+  const cell = powerCell(piece.shape);
+  drawIcon(context, POWERS[piece.power].icon, x + cell.c, y + cell.r, size);
 }
 
 function drawShape(context, shape, x, y, size, alpha) {
@@ -362,7 +452,7 @@ function draw() {
   if (!current || state === 'over') return;
 
   drawShape(ctx, current.shape, current.x, ghostY(), BLOCK, 0.2);
-  drawShape(ctx, current.shape, current.x, current.y, BLOCK);
+  drawPiece(ctx, current, current.x, current.y, BLOCK);
   drawEffects();
 }
 
@@ -373,6 +463,7 @@ function drawEffects() {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.globalAlpha = 1;
   }
+  if (freezeTime > 0) drawStatus(`❄️ ${Math.ceil(freezeTime / 1000)}s`, 0);
   if (!fx) return;
   ctx.globalAlpha = Math.min(1, fx.time / 400);
   ctx.font = 'bold 26px system-ui, sans-serif';
@@ -389,11 +480,18 @@ function drawEffects() {
   ctx.globalAlpha = 1;
 }
 
+function drawStatus(text, index) {
+  ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = accentColor;
+  ctx.fillText(text, 8, 20 + index * 20);
+}
+
 // Draws a piece centred in a 4×4 grid whose top-left corner is (0, top) in cells
 function drawPreview(context, piece, cell, top = 0) {
   const offX = Math.floor((4 - piece.shape[0].length) / 2);
   const offY = Math.floor((4 - piece.shape.length) / 2);
-  drawShape(context, piece.shape, offX, top + offY, cell);
+  drawPiece(context, piece, offX, top + offY, cell);
 }
 
 function drawPreviews() {
@@ -456,6 +554,10 @@ function togglePause() {
 function update(dt) {
   flashTime = Math.max(0, flashTime - dt);
   if (fx && (fx.time -= dt) <= 0) fx = null;
+  if (freezeTime > 0) {
+    freezeTime = Math.max(0, freezeTime - dt);
+    return;
+  }
   dropAccum += dt;
   if (dropAccum >= dropInterval) {
     dropAccum = 0;
@@ -487,6 +589,7 @@ function resetStats() {
   lastMoveRotate = false;
   fx = null;
   flashTime = 0;
+  freezeTime = 0;
   updateHUD();
 }
 
