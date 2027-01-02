@@ -13,6 +13,11 @@ const COLORS = [
   '#e57373', // Z - red
   '#90caf9', // J - pale blue
   '#ffb74d', // L - orange
+  '#f06292', // + - pink
+  '#4db6ac', // U - teal
+  '#dce775', // Y - lime
+  '#b0bec5', // 1×1 - silver
+  '#a1887f', // 3×3 hollow - brown
 ];
 
 const PIECES = [
@@ -24,9 +29,17 @@ const PIECES = [
   [[5,5,0],[0,5,5],[0,0,0]],                  // Z
   [[6,0,0],[6,6,6],[0,0,0]],                  // J
   [[0,0,7],[7,7,7],[0,0,0]],                  // L
+  [[0,8,0],[8,8,8],[0,8,0]],                  // +
+  [[9,0,9],[9,9,9],[0,0,0]],                  // U
+  [[0,0,0,0],[0,10,0,0],[10,10,10,10],[0,0,0,0]], // Y
+  [[11]],                                     // 1×1
+  [[12,12,12],[12,0,12],[12,12,12]],          // 3×3 hollow
 ];
 
 const STANDARD_TYPES = 7;
+const EXTRA_TYPES = [8, 9, 10, 12]; // random spawns; 1×1 is only a reward
+const SINGLE_TYPE = 11;
+const EXTRA_CHANCE = 0.1;
 const LINE_SCORES = [0, 100, 300, 500, 800];
 const TSPIN_SCORES = [400, 800, 1200, 1600]; // 0–3 lines
 const T_TYPE = 3;
@@ -88,8 +101,15 @@ function makePiece(type) {
   return { type, shape, x: Math.floor(COLS / 2) - Math.floor(shape[0].length / 2), y: 0 };
 }
 
+function randomStandardType() {
+  return Math.floor(Math.random() * STANDARD_TYPES) + 1;
+}
+
 function randomPiece() {
-  return makePiece(Math.floor(Math.random() * STANDARD_TYPES) + 1);
+  if (mode.extraPieces && Math.random() < EXTRA_CHANCE) {
+    return makePiece(EXTRA_TYPES[Math.floor(Math.random() * EXTRA_TYPES.length)]);
+  }
+  return makePiece(randomStandardType());
 }
 
 function fillQueue() {
@@ -270,7 +290,9 @@ function softDrop() {
 function lockPiece() {
   const tspin = mode.combos && isTSpin();
   merge();
-  scoreClear(clearLines(), tspin);
+  const cleared = clearLines();
+  scoreClear(cleared, tspin);
+  if (mode.extraPieces && cleared >= 4) queue.unshift(makePiece(SINGLE_TYPE));
   updateHUD();
   spawn();
 }
